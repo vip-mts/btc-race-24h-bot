@@ -7,12 +7,16 @@ Strategy (long only, one asset CBBTC/USDC, starts with 1,000 USDC):
     window is long enough that the move it catches (a real hourly trend) is
     much larger than the ~26 bps a full-size round trip pays in fees,
     slippage and price impact, while the +50 bps bar is high enough that
-    flat, choppy hours do not trigger a trade at all.
+    flat, choppy hours do not trigger a trade at all. The entry also needs
+    the 10-bar return to be non-negative, so a stale hourly jump cannot
+    trigger a buy while the price is already falling, and it is blocked
+    for 30 bars after any exit, so a stop-out is not re-bought straight
+    into the same falling stretch.
   * Exit: when the 60-minute return falls to -80 bps or below, the hourly
     trend has turned, so sell the whole position.
-  * Safety net: a trailing stop 150 bps below the highest price seen since
+  * Safety net: a trailing stop 100 bps below the highest price seen since
     entry (entry fill price or any later close, whichever is higher) sells
-    the whole position. This caps the loss on any single trade near 1.5%
+    the whole position. This caps the loss on any single trade near 1.0%
     plus the round-trip cost, keeping maximum drawdown far below the 25%
     guardrail.
   * No trade is placed during the warm-up batches, on the last batch, or
@@ -42,7 +46,14 @@ ENTRY_BPS = 50
 # Exit when the 60-minute return is at most this many basis points.
 EXIT_BPS = -80
 # Trailing stop, in basis points below the peak since entry.
-STOP_BPS = 150
+STOP_BPS = 100
+# Entry also needs the short-term trend to agree: the return over the last
+# SHORT_CONFIRM_BARS bars must not be negative, so a stale 60-bar jump
+# cannot trigger a buy while the price is already falling.
+SHORT_CONFIRM_BARS = 10
+# Bars to wait after any exit before a new entry, so a stop-out is not
+# immediately re-bought into the same falling stretch.
+COOLDOWN_BARS = 30
 # Slippage guard on every order, in basis points from the latest close.
 # One-minute moves are far smaller than this; it only guards against a
 # freak gap between the close a decision is based on and the next open.
@@ -54,6 +65,8 @@ _closes = []
 _entry_price = None
 # Highest price seen since entry (fill price or a later close), or None.
 _peak_since_entry = None
+# Bars remaining in the post-exit entry freeze, or 0.
+_cooldown = 0
 
 
 def _momentum_bps():
@@ -62,6 +75,15 @@ def _momentum_bps():
         return None
     now = _closes[-1]
     then = _closes[-1 - MOMENTUM_BARS]
+    return (now - then) * 10000 // then
+
+
+def _short_return_bps():
+    """Return of the latest close vs the close SHORT_CONFIRM_BARS bars ago, in bps."""
+    if len(_closes) <= SHORT_CONFIRM_BARS:
+        return None
+    now = _closes[-1]
+    then = _closes[-1 - SHORT_CONFIRM_BARS]
     return (now - then) * 10000 // then
 
 
@@ -81,11 +103,13 @@ def _sync_position(state):
 
 
 def on_batch(state, batch):
-    global _peak_since_entry
+    global _peak_since_entry, _cooldown
     bar = state.latest.get(SYMBOL)
     if bar is not None:
         _closes.append(int(bar["c"]))
     _sync_position(state)
+    if _cooldown > 0:
+        _cooldown -= 1
     if state.warming_up:
         return []
     price = state.close(SYMBOL)
@@ -94,10 +118,13 @@ def on_batch(state, batch):
     if _peak_since_entry is not None and price > _peak_since_entry:
         _peak_since_entry = price
     momentum = _momentum_bps()
+    short_return = _short_return_bps()
     holding = state.positions.get(SYMBOL)
     in_position = holding is not None and holding.qty > 0
     if not in_position:
-        if momentum is not None and momentum >= ENTRY_BPS and state.cash > 0:
+        if (_cooldown == 0 and momentum is not None and momentum >= ENTRY_BPS
+                and short_return is not None and short_return >= 0
+                and state.cash > 0):
             return [{
                 "side": "buy",
                 "symbol": SYMBOL,
@@ -107,6 +134,7 @@ def on_batch(state, batch):
         return []
     # In a position: exit on trend turn or trailing stop.
     if momentum is not None and momentum <= EXIT_BPS:
+        _cooldown = COOLDOWN_BARS
         return [{
             "side": "sell",
             "symbol": SYMBOL,
@@ -114,6 +142,7 @@ def on_batch(state, batch):
             "max_slippage_bps": MAX_SLIPPAGE_BPS,
         }]
     if _peak_since_entry is not None and price * 10000 <= _peak_since_entry * (10000 - STOP_BPS):
+        _cooldown = COOLDOWN_BARS
         return [{
             "side": "sell",
             "symbol": SYMBOL,
